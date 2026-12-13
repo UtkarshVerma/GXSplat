@@ -11,3 +11,6 @@ volume_raw
 FIPS_raw
 FIPS_processed
 other_scripts
+# Benchmark outputs
+results/
+.venv/

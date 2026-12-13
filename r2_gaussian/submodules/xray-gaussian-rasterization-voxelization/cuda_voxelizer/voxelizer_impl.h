@@ -14,6 +14,7 @@
 #include <iostream>
 #include <vector>
 #include "voxelizer.h"
+#include <cstdint>
 #include <cuda_runtime_api.h>
 
 
