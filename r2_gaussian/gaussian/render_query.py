@@ -122,6 +122,7 @@ def render(
         prefiltered=False,
         mode=viewpoint_camera.mode,
         debug=pipe.debug,
+        variant=pipe.raster_variant,
     )
 
     rasterizer = GaussianRasterizer(raster_settings=raster_settings)

@@ -14,6 +14,13 @@ import torch.nn as nn
 import torch
 from . import _C
 
+_VARIANTS = (
+    _C.Variant.Baseline,
+    _C.Variant.NoDepsort,
+    _C.Variant.Coalesce,
+    _C.Variant.Accutile,
+)
+
 
 def cpu_deep_copy_tuple(input_tuple):
     copied_tensors = [
@@ -74,6 +81,7 @@ class _RasterizeGaussians(torch.autograd.Function):
             raster_settings.prefiltered,
             raster_settings.mode,
             raster_settings.debug,
+            _VARIANTS[raster_settings.variant],
         )
 
         # Invoke C++/CUDA rasterizer
@@ -100,6 +108,7 @@ class _RasterizeGaussians(torch.autograd.Function):
         ctx.raster_settings = raster_settings
         ctx.num_rendered = num_rendered
         ctx.mode = raster_settings.mode
+        ctx.variant = raster_settings.variant
         ctx.save_for_backward(
             means3D,
             scales,
@@ -150,6 +159,7 @@ class _RasterizeGaussians(torch.autograd.Function):
             imgBuffer,
             mode,
             raster_settings.debug,
+            _VARIANTS[ctx.variant],
         )
 
         # Compute gradients for relevant tensors by invoking backward method
@@ -209,6 +219,8 @@ class GaussianRasterizationSettings(NamedTuple):
     prefiltered: bool
     mode: int
     debug: bool
+    # 0 baseline, 1 no depth sort, 2 coalesced duplicateWithKeys, 3 AccuTile.
+    variant: int = 0
 
 
 class GaussianRasterizer(nn.Module):

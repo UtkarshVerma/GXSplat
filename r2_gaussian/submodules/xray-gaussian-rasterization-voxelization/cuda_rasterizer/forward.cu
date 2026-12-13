@@ -195,7 +195,7 @@ __device__ void computeCov3D(const glm::vec3 scale, float mod, const glm::vec4 r
 }
 
 // Perform initial steps for each Gaussian prior to rasterization.
-template<int C>
+template<int C, CudaRasterizer::Rasterizer::Variant V>
 __global__ void preprocessCUDA(int P,
 	const float* orig_points,
 	const glm::vec3* scales,
@@ -273,19 +273,42 @@ __global__ void preprocessCUDA(int P,
 	float lambda2 = mid - sqrt(max(0.1f, mid * mid - det));
 	float my_radius = ceil(3.f * sqrt(max(lambda1, lambda2)));
 	float2 point_image = { ndc2Pix(p_proj.x, W), ndc2Pix(p_proj.y, H) };
+
+	if constexpr (V == CudaRasterizer::Rasterizer::Variant::Accutile)
+	{
+		(void)depths;
+		float4 conic_op = { conic.x, conic.y, conic.z, opacities[idx] };
+		float mu = cov.w;
+		uint32_t num_tiles = accuTileTouched(point_image, conic_op, conic_op.w * mu, grid, nullptr, 0);
+		if (num_tiles == 0)
+			return;
+
+		radii[idx] = my_radius;
+		points_xy_image[idx] = point_image;
+		conic_opacity[idx] = conic_op;
+		tiles_touched[idx] = num_tiles;
+		mus[idx] = mu;
+		return;
+	}
+	else
+	{
 	uint2 rect_min, rect_max;
 	getRect(point_image, my_radius, rect_min, rect_max, grid);
 	if ((rect_max.x - rect_min.x) * (rect_max.y - rect_min.y) == 0)
 		return;
 
 	// Store some useful helper data for the next steps.
-	depths[idx] = p_view.z;
+	if constexpr (V == CudaRasterizer::Rasterizer::Variant::Baseline)
+		depths[idx] = p_view.z;
+	else
+		(void)depths;
 	radii[idx] = my_radius;
 	points_xy_image[idx] = point_image;
 	// Inverse 2D covariance and opacity neatly pack into one float4
 	conic_opacity[idx] = { conic.x, conic.y, conic.z, opacities[idx] };
 	tiles_touched[idx] = (rect_max.y - rect_min.y) * (rect_max.x - rect_min.x);
 	mus[idx] = cov.w;
+	}
 }
 
 // Main rasterization method. Collaboratively works on one tile per
@@ -418,7 +441,8 @@ void FORWARD::render(
 }
 
 
-void FORWARD::preprocess(int P,
+void FORWARD::preprocess(CudaRasterizer::Rasterizer::Variant variant,
+	int P,
 	const float* means3D,
 	const glm::vec3* scales,
 	const float scale_modifier,
@@ -443,29 +467,31 @@ void FORWARD::preprocess(int P,
 	const int mode
 	)
 {
-	preprocessCUDA<NUM_CHANNELS> << <(P + 255) / 256, 256 >> > (
-		P,
-		means3D,
-		scales,
-		scale_modifier,
-		rotations,
-		opacities,
-		cov3D_precomp,
-		viewmatrix, 
-		projmatrix,
-		cam_pos,
-		W, H,
-		tan_fovx, tan_fovy,
-		focal_x, focal_y,
-		radii,
-		means2D,
-		depths,
-		cov3Ds,
-		conic_opacity,
-		mus,
-		grid,
-		tiles_touched,
-		prefiltered,
-		mode
-		);
+	switch (variant)
+	{
+	case CudaRasterizer::Rasterizer::Variant::Baseline:
+		preprocessCUDA<NUM_CHANNELS, CudaRasterizer::Rasterizer::Variant::Baseline> << <(P + 255) / 256, 256 >> > (
+			P, means3D, scales, scale_modifier, rotations, opacities, cov3D_precomp,
+			viewmatrix, projmatrix, cam_pos, W, H, tan_fovx, tan_fovy, focal_x, focal_y,
+			radii, means2D, depths, cov3Ds, conic_opacity, mus, grid, tiles_touched, prefiltered, mode);
+		break;
+	case CudaRasterizer::Rasterizer::Variant::NoDepsort:
+		preprocessCUDA<NUM_CHANNELS, CudaRasterizer::Rasterizer::Variant::NoDepsort> << <(P + 255) / 256, 256 >> > (
+			P, means3D, scales, scale_modifier, rotations, opacities, cov3D_precomp,
+			viewmatrix, projmatrix, cam_pos, W, H, tan_fovx, tan_fovy, focal_x, focal_y,
+			radii, means2D, depths, cov3Ds, conic_opacity, mus, grid, tiles_touched, prefiltered, mode);
+		break;
+	case CudaRasterizer::Rasterizer::Variant::Coalesce:
+		preprocessCUDA<NUM_CHANNELS, CudaRasterizer::Rasterizer::Variant::Coalesce> << <(P + 255) / 256, 256 >> > (
+			P, means3D, scales, scale_modifier, rotations, opacities, cov3D_precomp,
+			viewmatrix, projmatrix, cam_pos, W, H, tan_fovx, tan_fovy, focal_x, focal_y,
+			radii, means2D, depths, cov3Ds, conic_opacity, mus, grid, tiles_touched, prefiltered, mode);
+		break;
+	case CudaRasterizer::Rasterizer::Variant::Accutile:
+		preprocessCUDA<NUM_CHANNELS, CudaRasterizer::Rasterizer::Variant::Accutile> << <(P + 255) / 256, 256 >> > (
+			P, means3D, scales, scale_modifier, rotations, opacities, cov3D_precomp,
+			viewmatrix, projmatrix, cam_pos, W, H, tan_fovx, tan_fovy, focal_x, focal_y,
+			radii, means2D, depths, cov3Ds, conic_opacity, mus, grid, tiles_touched, prefiltered, mode);
+		break;
+	}
 }

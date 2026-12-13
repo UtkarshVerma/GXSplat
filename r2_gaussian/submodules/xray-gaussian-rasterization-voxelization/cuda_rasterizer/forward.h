@@ -17,11 +17,13 @@
 #include "device_launch_parameters.h"
 #define GLM_FORCE_CUDA
 #include <glm/glm.hpp>
+#include "rasterizer.h"
 
 namespace FORWARD
 {
 	// Perform initial steps for each Gaussian prior to rasterization.
-	void preprocess(int P, 
+	void preprocess(CudaRasterizer::Rasterizer::Variant variant,
+		int P,
 		const float* orig_points,
 		const glm::vec3* scales,
 		const float scale_modifier,

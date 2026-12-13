@@ -167,6 +167,121 @@ __forceinline__ __device__ bool in_frustum(int idx,
 	return true;
 }
 
+// AccuTile: tight ellipse-based tile bounds (SpeedySplat).
+// When tile_list is null, the function only counts tiles.
+__forceinline__ __device__ float2 computeEllipseIntersection(
+	const float4 con_o, const float disc, const float t, const float2 p,
+	const bool is_y, const float coord)
+{
+	float p_u = is_y ? p.y : p.x;
+	float p_v = is_y ? p.x : p.y;
+	float coeff = is_y ? con_o.x : con_o.z;
+	float h = coord - p_u;
+	float sqrt_term = sqrtf(disc * h * h + t * coeff);
+	return {(-con_o.y * h - sqrt_term) / coeff + p_v,
+		(-con_o.y * h + sqrt_term) / coeff + p_v};
+}
+
+__forceinline__ __device__ uint32_t accuTileTouched(
+	const float2 p, const float4 con_o, const float opacity_mu, const dim3 grid,
+	uint32_t* tile_list, uint32_t write_offset)
+{
+	float disc = con_o.y * con_o.y - con_o.x * con_o.z;
+
+	if (con_o.x <= 0 || con_o.z <= 0 || disc >= 0)
+		return 0;
+
+	constexpr float kAlphaCutoff = 0.00001f;
+	float t = -2.0f * logf(kAlphaCutoff / opacity_mu);
+	t = fmaxf(9.0f, fminf(t, 24.0f));
+
+	float x_term = sqrtf(-(con_o.y * con_o.y * t) / (disc * con_o.x));
+	x_term = (con_o.y < 0) ? x_term : -x_term;
+	float y_term = sqrtf(-(con_o.y * con_o.y * t) / (disc * con_o.z));
+	y_term = (con_o.y < 0) ? y_term : -y_term;
+
+	float2 bbox_argmin = {p.y - y_term, p.x - x_term};
+	float2 bbox_argmax = {p.y + y_term, p.x + x_term};
+
+	float2 bbox_min = {
+		computeEllipseIntersection(con_o, disc, t, p, true, bbox_argmin.x).x,
+		computeEllipseIntersection(con_o, disc, t, p, false, bbox_argmin.y).x};
+	float2 bbox_max = {
+		computeEllipseIntersection(con_o, disc, t, p, true, bbox_argmax.x).y,
+		computeEllipseIntersection(con_o, disc, t, p, false, bbox_argmax.y).y};
+
+	int2 rect_min = {max(0, min((int)grid.x, (int)(bbox_min.x / BLOCK_X))),
+		max(0, min((int)grid.y, (int)(bbox_min.y / BLOCK_Y)))};
+	int2 rect_max = {max(0, min((int)grid.x, (int)(bbox_max.x / BLOCK_X + 1))),
+		max(0, min((int)grid.y, (int)(bbox_max.y / BLOCK_Y + 1)))};
+
+	int y_span = rect_max.y - rect_min.y;
+	int x_span = rect_max.x - rect_min.x;
+	if (y_span * x_span == 0)
+		return 0;
+
+	bool is_y = y_span < x_span;
+	float block_u = is_y ? BLOCK_Y : BLOCK_X;
+	float block_v = is_y ? BLOCK_X : BLOCK_Y;
+
+	if (is_y)
+	{
+		rect_min = {rect_min.y, rect_min.x};
+		rect_max = {rect_max.y, rect_max.x};
+		bbox_min = {bbox_min.y, bbox_min.x};
+		bbox_max = {bbox_max.y, bbox_max.x};
+		bbox_argmin = {bbox_argmin.y, bbox_argmin.x};
+		bbox_argmax = {bbox_argmax.y, bbox_argmax.x};
+	}
+
+	uint32_t tiles_count = 0;
+	float2 intersect_min_line, intersect_max_line;
+	float ellipse_min, ellipse_max;
+	intersect_max_line = {bbox_max.y, bbox_min.y};
+	float min_line = rect_min.x * block_u;
+
+	if (bbox_min.x <= min_line)
+		intersect_min_line = computeEllipseIntersection(con_o, disc, t, p, is_y, min_line);
+	else
+		intersect_min_line = intersect_max_line;
+
+	for (int u = rect_min.x; u < rect_max.x; ++u)
+	{
+		float max_line = min_line + block_u;
+		if (max_line <= bbox_max.x)
+			intersect_max_line = computeEllipseIntersection(con_o, disc, t, p, is_y, max_line);
+
+		if (min_line <= bbox_argmin.y && bbox_argmin.y < max_line)
+			ellipse_min = bbox_min.y;
+		else
+			ellipse_min = min(intersect_min_line.x, intersect_max_line.x);
+
+		if (min_line <= bbox_argmax.y && bbox_argmax.y < max_line)
+			ellipse_max = bbox_max.y;
+		else
+			ellipse_max = max(intersect_min_line.y, intersect_max_line.y);
+
+		int min_tile_v = max(rect_min.y, min(rect_max.y, (int)(ellipse_min / block_v)));
+		int max_tile_v = min(rect_max.y, max(rect_min.y, (int)(ellipse_max / block_v + 1)));
+		int tiles_in_slice = max_tile_v - min_tile_v;
+		tiles_count += tiles_in_slice;
+
+		if (tile_list != nullptr)
+		{
+			for (int v = min_tile_v; v < max_tile_v; v++)
+			{
+				uint32_t tile_id = is_y ? (u * grid.x + v) : (v * grid.x + u);
+				tile_list[write_offset++] = tile_id;
+			}
+		}
+
+		intersect_min_line = intersect_max_line;
+		min_line = max_line;
+	}
+
+	return tiles_count;
+}
+
 #define CHECK_CUDA(A, debug) \
 A; if(debug) { \
 auto ret = cudaDeviceSynchronize(); \

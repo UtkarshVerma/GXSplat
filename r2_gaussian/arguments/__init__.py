@@ -39,6 +39,8 @@ class PipelineParams(ParamGroup):
     def __init__(self, parser):
         self.compute_cov3D_python = False
         self.debug = False
+        # 0 baseline, 1 no depth sort, 2 coalesced duplicateWithKeys, 3 AccuTile.
+        self.raster_variant = 0
         super().__init__(parser, "Pipeline Parameters")
 
 

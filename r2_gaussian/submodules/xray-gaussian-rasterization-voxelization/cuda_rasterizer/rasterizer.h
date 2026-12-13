@@ -24,7 +24,14 @@ namespace CudaRasterizer
     class Rasterizer
 	{
 	public:
-        
+		enum class Variant
+		{
+			Baseline = 0,
+			NoDepsort = 1,
+			Coalesce = 2,
+			Accutile = 3,
+		};
+
         // Basic Function
 		static void markVisible(
 			int P,
@@ -53,7 +60,8 @@ namespace CudaRasterizer
 			const int mode,
 			float* out_color,
 			int* radii = nullptr,
-			bool debug = false);
+			bool debug = false,
+			Variant variant = Variant::Baseline);
 
 		static void backward(
 			const int P, int R,
@@ -81,7 +89,8 @@ namespace CudaRasterizer
 			float* dL_dscale,
 			float* dL_drot,
 			const int mode,
-			bool debug);
+			bool debug,
+			Variant variant = Variant::Baseline);
 	};
 
 };

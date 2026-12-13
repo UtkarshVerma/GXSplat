@@ -14,6 +14,7 @@
 #include <fstream>
 #include <algorithm>
 #include <numeric>
+#include <stdexcept>
 #include <cuda.h>
 #include "cuda_runtime.h"
 #include "device_launch_parameters.h"
@@ -65,9 +66,19 @@ __global__ void checkFrustum(int P,
 	present[idx] = in_frustum(idx, orig_points, viewmatrix, projmatrix, false, p_view);
 }
 
+__device__ __forceinline__ uint32_t tileIdFromKey(uint64_t key)
+{
+	return static_cast<uint32_t>(key >> 32);
+}
+
+__device__ __forceinline__ uint32_t tileIdFromKey(uint32_t key)
+{
+	return key;
+}
+
 // Generates one key/value pair for all Gaussian / tile overlaps. 
 // Run once per Gaussian (1:N mapping).
-__global__ void duplicateWithKeys(
+__global__ void duplicateWithKeysBaseline(
 	int P,
 	const float2* points_xy,
 	const float* depths,
@@ -87,7 +98,6 @@ __global__ void duplicateWithKeys(
 		// Find this Gaussian's offset in buffer for writing keys/values.
 		uint32_t off = (idx == 0) ? 0 : offsets[idx - 1];
 		uint2 rect_min, rect_max;
-
 		getRect(points_xy[idx], radii[idx], rect_min, rect_max, grid);
 
 		// For each tile that the bounding rect overlaps, emit a 
@@ -110,23 +120,142 @@ __global__ void duplicateWithKeys(
 	}
 }
 
+// Generates one key/value pair for all Gaussian / tile overlaps. 
+// Run once per Gaussian (1:N mapping).
+// Key contains only tile ID - no depth sorting within tiles.
+__global__ void duplicateWithKeysTile(
+	int P,
+	const float2* points_xy,
+	const uint32_t* offsets,
+	uint32_t* gaussian_keys_unsorted,
+	uint32_t* gaussian_values_unsorted,
+	int* radii,
+	dim3 grid)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= P)
+		return;
+
+	// Generate no key/value pair for invisible Gaussians
+	if (radii[idx] > 0)
+	{
+		// Find this Gaussian's offset in buffer for writing keys/values.
+		uint32_t off = (idx == 0) ? 0 : offsets[idx - 1];
+		uint2 rect_min, rect_max;
+		getRect(points_xy[idx], radii[idx], rect_min, rect_max, grid);
+
+		// For each tile that the bounding rect overlaps, emit a 
+		// key/value pair. Key contains only tile ID - no depth sorting.
+		for (int y = rect_min.y; y < rect_max.y; y++)
+		{
+			for (int x = rect_min.x; x < rect_max.x; x++)
+			{
+				gaussian_keys_unsorted[off] = y * grid.x + x;
+				gaussian_values_unsorted[off] = idx;
+				off++;
+			}
+		}
+	}
+}
+
+// Coalesced key duplication: one thread per output entry instead of one per Gaussian.
+// Uses binary search to find which Gaussian owns each output entry.
+// Key format: [tile_id (32 bits)] - no depth, just tile grouping
+__global__ void duplicateWithKeysCoalesce(
+	int num_rendered,
+	int gaussian_count,
+	const float2* points_xy,
+	const uint32_t* offsets,
+	uint32_t* gaussian_keys_unsorted,
+	uint32_t* gaussian_values_unsorted,
+	const int* radii,
+	dim3 grid)
+{
+	auto output_index = cg::this_grid().thread_rank();
+	if (output_index >= num_rendered)
+		return;
+
+	// Binary search to find first Gaussian where offsets[i] > output_index.
+	uint32_t lo = 0, hi = gaussian_count;
+	while (lo < hi)
+	{
+		uint32_t mid = (lo + hi) / 2;
+		if (offsets[mid] <= output_index)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	const uint32_t gaussian_index = lo;
+
+	// Compute which tile within this Gaussian's rect we're writing.
+	const uint32_t gaussian_start = (gaussian_index == 0) ? 0 : offsets[gaussian_index - 1];
+	const uint32_t local_index = output_index - gaussian_start;
+
+	// Get the bounding rect for this Gaussian.
+	uint2 rect_min, rect_max;
+	getRect(points_xy[gaussian_index], radii[gaussian_index], rect_min, rect_max, grid);
+
+	// Convert local index to (x, y) within the rect.
+	const uint32_t rect_width = rect_max.x - rect_min.x;
+	const uint32_t local_y = local_index / rect_width;
+	const uint32_t local_x = local_index % rect_width;
+
+	// Write key with tile_id only (no depth), value is gaussian index.
+	gaussian_keys_unsorted[output_index] = (rect_min.y + local_y) * grid.x + (rect_min.x + local_x);
+	gaussian_values_unsorted[output_index] = gaussian_index;
+}
+
+// AccuTile key duplication: one thread per Gaussian, writes tiles using AccuTile.
+// Key format: [tile_id (32 bits)] - no depth, just tile grouping
+__global__ void duplicateWithKeysAccuTile(
+	int P,
+	const float2* points_xy,
+	const float4* conic_opacities,
+	const float* mus,
+	const uint32_t* offsets,
+	uint32_t* gaussian_keys_unsorted,
+	uint32_t* gaussian_values_unsorted,
+	dim3 grid)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= P)
+		return;
+
+	// Get write offset for this Gaussian
+	const uint32_t write_offset = (idx == 0) ? 0 : offsets[idx - 1];
+
+	// Skip Gaussians that don't touch any tiles
+	const uint32_t num_tiles = offsets[idx] - write_offset;
+	if (num_tiles == 0)
+		return;
+
+	// Use AccuTile to write tile keys
+	const float opacity_mu = conic_opacities[idx].w * mus[idx];
+	accuTileTouched(points_xy[idx], conic_opacities[idx], opacity_mu, grid,
+		gaussian_keys_unsorted, write_offset);
+
+	// Write gaussian indices for each tile
+	for (uint32_t i = 0; i < num_tiles; i++)
+		gaussian_values_unsorted[write_offset + i] = idx;
+}
+
 // Check keys to see if it is at the start/end of one tile's range in 
 // the full sorted list. If yes, write start/end of this tile. 
 // Run once per instanced (duplicated) Gaussian ID.
-__global__ void identifyTileRanges(int L, uint64_t* point_list_keys, uint2* ranges)
+template <typename KeyT>
+__global__ void identifyTileRanges(int L, KeyT* point_list_keys, uint2* ranges)
 {
 	auto idx = cg::this_grid().thread_rank();
 	if (idx >= L)
 		return;
 
 	// Read tile ID from key. Update start/end of tile range if at limit.
-	uint64_t key = point_list_keys[idx];
-	uint32_t currtile = key >> 32;
+	uint32_t currtile = tileIdFromKey(point_list_keys[idx]);
 	if (idx == 0)
 		ranges[currtile].x = 0;
 	else
 	{
-		uint32_t prevtile = point_list_keys[idx - 1] >> 32;
+		uint32_t prevtile = tileIdFromKey(point_list_keys[idx - 1]);
 		if (currtile != prevtile)
 		{
 			ranges[prevtile].y = idx;
@@ -152,10 +281,13 @@ void CudaRasterizer::Rasterizer::markVisible(
 		present);
 }
 
+template<CudaRasterizer::Rasterizer::Variant V>
 CudaRasterizer::GeometryState CudaRasterizer::GeometryState::fromChunk(char*& chunk, size_t P)
 {
 	GeometryState geom;
-	obtain(chunk, geom.depths, P, 128);
+	geom.depths = nullptr;
+	if constexpr (V == Rasterizer::Variant::Baseline)
+		obtain(chunk, geom.depths, P, 128);
 	obtain(chunk, geom.internal_radii, P, 128);
 	obtain(chunk, geom.means2D, P, 128);
 	obtain(chunk, geom.cov3D, P * 6, 128);
@@ -176,13 +308,14 @@ CudaRasterizer::ImageState CudaRasterizer::ImageState::fromChunk(char*& chunk, s
 	return img;
 }
 
-CudaRasterizer::BinningState CudaRasterizer::BinningState::fromChunk(char*& chunk, size_t P)
+template<typename KeyT>
+CudaRasterizer::BinningState<KeyT> CudaRasterizer::BinningState<KeyT>::fromChunk(char*& chunk, size_t P)
 {
 	BinningState binning;
 	obtain(chunk, binning.point_list, P, 128);
 	obtain(chunk, binning.point_list_unsorted, P, 128);
-	obtain(chunk, binning.point_list_keys, P, 128);
 	obtain(chunk, binning.point_list_keys_unsorted, P, 128);
+	obtain(chunk, binning.point_list_keys, P, 128);
 	cub::DeviceRadixSort::SortPairs(
 		nullptr, binning.sorting_size,
 		binning.point_list_keys_unsorted, binning.point_list_keys,
@@ -193,7 +326,10 @@ CudaRasterizer::BinningState CudaRasterizer::BinningState::fromChunk(char*& chun
 
 // Forward rendering procedure for differentiable rasterization
 // of Gaussians.
-int CudaRasterizer::Rasterizer::forward(
+namespace CudaRasterizer
+{
+template<Rasterizer::Variant V>
+static int rasterizeForward(
 	std::function<char* (size_t)> geometryBuffer,
 	std::function<char* (size_t)> binningBuffer,
 	std::function<char* (size_t)> imageBuffer,
@@ -214,14 +350,17 @@ int CudaRasterizer::Rasterizer::forward(
 	float* out_color,
 	int* radii,
 	bool debug)
-{	
-
+{
 	const float focal_y = height / (2.0f * tan_fovy);  // tan_fovy=1 when parallel
 	const float focal_x = width / (2.0f * tan_fovx);  // tan_fovx=1 when parallel
 
-	size_t chunk_size = required<GeometryState>(P);
+	using KeyT = std::conditional_t<V == Rasterizer::Variant::Baseline, uint64_t, uint32_t>;
+
+	char* geom_size = nullptr;
+	GeometryState::fromChunk<V>(geom_size, P);
+	size_t chunk_size = (size_t)geom_size + 128;
 	char* chunkptr = geometryBuffer(chunk_size);
-	GeometryState geomState = GeometryState::fromChunk(chunkptr, P);
+	GeometryState geomState = GeometryState::fromChunk<V>(chunkptr, P);
 
 	if (radii == nullptr)
 	{
@@ -243,6 +382,7 @@ int CudaRasterizer::Rasterizer::forward(
 
 	// Run preprocessing per-Gaussian (transformation, bounding)
 	CHECK_CUDA(FORWARD::preprocess(
+		V,
 		P, 
 		means3D,
 		(glm::vec3*)scales,
@@ -266,10 +406,7 @@ int CudaRasterizer::Rasterizer::forward(
 		prefiltered,
 		mode
 	), debug)
-	
 
-	//! Although order does not matter in X-ray imaging, we keep the ordering process in 3DGS for simplity.
-	//TODO Remove sorting part in the futre, if possible.
 	// Compute prefix sum over full list of touched tile counts by Gaussians
 	// E.g., [2, 3, 0, 2, 1] -> [2, 5, 5, 7, 8]
 	CHECK_CUDA(cub::DeviceScan::InclusiveSum(geomState.scanning_space, geomState.scan_size, geomState.tiles_touched, geomState.point_offsets, P), debug)
@@ -278,24 +415,84 @@ int CudaRasterizer::Rasterizer::forward(
 	int num_rendered;
 	CHECK_CUDA(cudaMemcpy(&num_rendered, geomState.point_offsets + P - 1, sizeof(int), cudaMemcpyDeviceToHost), debug);
 
-	size_t binning_chunk_size = required<BinningState>(num_rendered);
+	using Binning = BinningState<KeyT>;
+	size_t binning_chunk_size = required<Binning>(num_rendered);
 	char* binning_chunkptr = binningBuffer(binning_chunk_size);
-	BinningState binningState = BinningState::fromChunk(binning_chunkptr, num_rendered);
+	Binning binningState = Binning::fromChunk(binning_chunkptr, num_rendered);
 
-	// For each instance to be rendered, produce adequate [ tile | depth ] key 
-	// and corresponding dublicated Gaussian indices to be sorted
-	duplicateWithKeys << <(P + 255) / 256, 256 >> > (
-		P,
-		geomState.means2D,
-		geomState.depths,
-		geomState.point_offsets,
-		binningState.point_list_keys_unsorted,
-		binningState.point_list_unsorted,
-		radii,
-		tile_grid)
+	switch (V)
+	{
+	case Rasterizer::Variant::Baseline:
+		if constexpr (V == Rasterizer::Variant::Baseline)
+		{
+			//! Although order does not matter in X-ray imaging, we keep the ordering process in 3DGS for simplity.
+			//TODO Remove sorting part in the futre, if possible.
+			// For each instance to be rendered, produce adequate [ tile | depth ] key 
+			// and corresponding dublicated Gaussian indices to be sorted
+			duplicateWithKeysBaseline << <(P + 255) / 256, 256 >> > (
+				P,
+				geomState.means2D,
+				geomState.depths,
+				geomState.point_offsets,
+				binningState.point_list_keys_unsorted,
+				binningState.point_list_unsorted,
+				radii,
+				tile_grid);
+		}
+		break;
+	case Rasterizer::Variant::Coalesce:
+		if constexpr (V == Rasterizer::Variant::Coalesce)
+		{
+			// For each output entry, produce adequate [ tile ] key
+			// and corresponding Gaussian indices to be sorted.
+			// Uses coalesced writes: one thread per output entry with binary search.
+			duplicateWithKeysCoalesce << <(num_rendered + 255) / 256, 256 >> > (
+				num_rendered,
+				P,
+				geomState.means2D,
+				geomState.point_offsets,
+				binningState.point_list_keys_unsorted,
+				binningState.point_list_unsorted,
+				radii,
+				tile_grid);
+		}
+		break;
+	case Rasterizer::Variant::Accutile:
+		if constexpr (V == Rasterizer::Variant::Accutile)
+		{
+			// For each Gaussian, produce [ tile ] key using AccuTile
+			// and corresponding duplicated Gaussian indices to be sorted
+			duplicateWithKeysAccuTile << <(P + 255) / 256, 256 >> > (
+				P,
+				geomState.means2D,
+				geomState.conic_opacity,
+				geomState.mus,
+				geomState.point_offsets,
+				binningState.point_list_keys_unsorted,
+				binningState.point_list_unsorted,
+				tile_grid);
+		}
+		break;
+	case Rasterizer::Variant::NoDepsort:
+		if constexpr (V == Rasterizer::Variant::NoDepsort)
+		{
+			// For each instance to be rendered, produce adequate [ tile ] key 
+			// and corresponding dublicated Gaussian indices to be sorted
+			duplicateWithKeysTile << <(P + 255) / 256, 256 >> > (
+				P,
+				geomState.means2D,
+				geomState.point_offsets,
+				binningState.point_list_keys_unsorted,
+				binningState.point_list_unsorted,
+				radii,
+				tile_grid);
+		}
+		break;
+	}
 	CHECK_CUDA(, debug)
 
 	int bit = getHigherMsb(tile_grid.x * tile_grid.y);
+	const int end_bit = V == Rasterizer::Variant::Baseline ? 32 + bit : bit;
 
 	// Sort complete list of (duplicated) Gaussian indices by keys
 	CHECK_CUDA(cub::DeviceRadixSort::SortPairs(
@@ -303,13 +500,13 @@ int CudaRasterizer::Rasterizer::forward(
 		binningState.sorting_size,
 		binningState.point_list_keys_unsorted, binningState.point_list_keys,
 		binningState.point_list_unsorted, binningState.point_list,
-		num_rendered, 0, 32 + bit), debug)
+		num_rendered, 0, end_bit), debug)
 
 	CHECK_CUDA(cudaMemset(imgState.ranges, 0, tile_grid.x * tile_grid.y * sizeof(uint2)), debug);
 
 	// Identify start and end of per-tile workloads in sorted list
 	if (num_rendered > 0)
-		identifyTileRanges << <(num_rendered + 255) / 256, 256 >> > (
+		identifyTileRanges<KeyT> << <(num_rendered + 255) / 256, 256 >> > (
 			num_rendered,
 			binningState.point_list_keys,
 			imgState.ranges);
@@ -329,10 +526,47 @@ int CudaRasterizer::Rasterizer::forward(
 
 	return num_rendered;
 }
+}
+
+int CudaRasterizer::Rasterizer::forward(
+	std::function<char* (size_t)> geometryBuffer,
+	std::function<char* (size_t)> binningBuffer,
+	std::function<char* (size_t)> imageBuffer,
+	const int P,
+	const int width, int height,
+	const float* means3D,
+	const float* opacities,
+	const float* scales,
+	const float scale_modifier,
+	const float* rotations,
+	const float* cov3D_precomp,
+	const float* viewmatrix,
+	const float* projmatrix,
+	const float* cam_pos,
+	const float tan_fovx, float tan_fovy,
+	const bool prefiltered,
+	const int mode,
+	float* out_color,
+	int* radii,
+	bool debug,
+	Variant variant)
+{
+	switch (variant)
+	{
+	case Variant::Baseline: return rasterizeForward<Variant::Baseline>(geometryBuffer, binningBuffer, imageBuffer, P, width, height, means3D, opacities, scales, scale_modifier, rotations, cov3D_precomp, viewmatrix, projmatrix, cam_pos, tan_fovx, tan_fovy, prefiltered, mode, out_color, radii, debug);
+	case Variant::NoDepsort: return rasterizeForward<Variant::NoDepsort>(geometryBuffer, binningBuffer, imageBuffer, P, width, height, means3D, opacities, scales, scale_modifier, rotations, cov3D_precomp, viewmatrix, projmatrix, cam_pos, tan_fovx, tan_fovy, prefiltered, mode, out_color, radii, debug);
+	case Variant::Coalesce: return rasterizeForward<Variant::Coalesce>(geometryBuffer, binningBuffer, imageBuffer, P, width, height, means3D, opacities, scales, scale_modifier, rotations, cov3D_precomp, viewmatrix, projmatrix, cam_pos, tan_fovx, tan_fovy, prefiltered, mode, out_color, radii, debug);
+	case Variant::Accutile: return rasterizeForward<Variant::Accutile>(geometryBuffer, binningBuffer, imageBuffer, P, width, height, means3D, opacities, scales, scale_modifier, rotations, cov3D_precomp, viewmatrix, projmatrix, cam_pos, tan_fovx, tan_fovy, prefiltered, mode, out_color, radii, debug);
+	default: throw std::runtime_error("Unknown rasterizer variant");
+	}
+}
 
 // Produce necessary gradients for optimization, corresponding
 // to forward render pass
-void CudaRasterizer::Rasterizer::backward(
+namespace CudaRasterizer
+{
+template<Rasterizer::Variant V>
+static void rasterizeBackward(
 	const int P, int R, 
 	const int width, int height,
 	const float* means3D,
@@ -360,8 +594,9 @@ void CudaRasterizer::Rasterizer::backward(
 	const int mode,
 	bool debug)
 {
-	GeometryState geomState = GeometryState::fromChunk(geom_buffer, P);
-	BinningState binningState = BinningState::fromChunk(binning_buffer, R);
+	using KeyT = std::conditional_t<V == Rasterizer::Variant::Baseline, uint64_t, uint32_t>;
+	GeometryState geomState = GeometryState::fromChunk<V>(geom_buffer, P);
+	BinningState<KeyT> binningState = BinningState<KeyT>::fromChunk(binning_buffer, R);
 	ImageState imgState = ImageState::fromChunk(img_buffer, width * height);
 
 	if (radii == nullptr)
@@ -418,4 +653,44 @@ void CudaRasterizer::Rasterizer::backward(
 		(glm::vec3*)dL_dscale,
 		(glm::vec4*)dL_drot,
 		mode), debug)
+}
+}
+
+void CudaRasterizer::Rasterizer::backward(
+	const int P, int R,
+	const int width, int height,
+	const float* means3D,
+	const float* scales,
+	const float scale_modifier,
+	const float* rotations,
+	const float* cov3D_precomp,
+	const float* viewmatrix,
+	const float* projmatrix,
+	const float* campos,
+	const float tan_fovx, float tan_fovy,
+	const int* radii,
+	char* geom_buffer,
+	char* binning_buffer,
+	char* img_buffer,
+	const float* dL_dpix,
+	float* dL_dmean2D,
+	float* dL_dconic,
+	float* dL_dopacity,
+	float* dL_dmu,
+	float* dL_dmean3D,
+	float* dL_dcov3D,
+	float* dL_dscale,
+	float* dL_drot,
+	const int mode,
+	bool debug,
+	Variant variant)
+{
+	switch (variant)
+	{
+	case Variant::Baseline: rasterizeBackward<Variant::Baseline>(P, R, width, height, means3D, scales, scale_modifier, rotations, cov3D_precomp, viewmatrix, projmatrix, campos, tan_fovx, tan_fovy, radii, geom_buffer, binning_buffer, img_buffer, dL_dpix, dL_dmean2D, dL_dconic, dL_dopacity, dL_dmu, dL_dmean3D, dL_dcov3D, dL_dscale, dL_drot, mode, debug); break;
+	case Variant::NoDepsort: rasterizeBackward<Variant::NoDepsort>(P, R, width, height, means3D, scales, scale_modifier, rotations, cov3D_precomp, viewmatrix, projmatrix, campos, tan_fovx, tan_fovy, radii, geom_buffer, binning_buffer, img_buffer, dL_dpix, dL_dmean2D, dL_dconic, dL_dopacity, dL_dmu, dL_dmean3D, dL_dcov3D, dL_dscale, dL_drot, mode, debug); break;
+	case Variant::Coalesce: rasterizeBackward<Variant::Coalesce>(P, R, width, height, means3D, scales, scale_modifier, rotations, cov3D_precomp, viewmatrix, projmatrix, campos, tan_fovx, tan_fovy, radii, geom_buffer, binning_buffer, img_buffer, dL_dpix, dL_dmean2D, dL_dconic, dL_dopacity, dL_dmu, dL_dmean3D, dL_dcov3D, dL_dscale, dL_drot, mode, debug); break;
+	case Variant::Accutile: rasterizeBackward<Variant::Accutile>(P, R, width, height, means3D, scales, scale_modifier, rotations, cov3D_precomp, viewmatrix, projmatrix, campos, tan_fovx, tan_fovy, radii, geom_buffer, binning_buffer, img_buffer, dL_dpix, dL_dmean2D, dL_dconic, dL_dopacity, dL_dmu, dL_dmean3D, dL_dcov3D, dL_dscale, dL_drot, mode, debug); break;
+	default: throw std::runtime_error("Unknown rasterizer variant");
+	}
 }

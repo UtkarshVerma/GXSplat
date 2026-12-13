@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <tuple>
 #include <string>
+#include "cuda_rasterizer/rasterizer.h"
 
 std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 RasterizeGaussiansCUDA(
@@ -32,7 +33,8 @@ RasterizeGaussiansCUDA(
 	const torch::Tensor& campos,
 	const bool prefiltered,
 	const int mode,
-	const bool debug);
+	const bool debug,
+	const CudaRasterizer::Rasterizer::Variant variant);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 RasterizeGaussiansBackwardCUDA(
@@ -53,7 +55,8 @@ RasterizeGaussiansBackwardCUDA(
 	const torch::Tensor& binningBuffer,
 	const torch::Tensor& imageBuffer,
 	const int mode,
-	const bool debug);
+	const bool debug,
+	const CudaRasterizer::Rasterizer::Variant variant);
 		
 torch::Tensor markVisible(
 		torch::Tensor& means3D,

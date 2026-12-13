@@ -42,7 +42,8 @@ RasterizeGaussiansCUDA(
 	const torch::Tensor& campos,
 	const bool prefiltered,
 	const int mode,  // Scanner mode (0: parallel beam, 1: cone beam)
-	const bool debug)
+	const bool debug,
+	const CudaRasterizer::Rasterizer::Variant variant)
 {
   if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
     AT_ERROR("means3D must have dimensions (num_points, 3)");
@@ -91,7 +92,8 @@ RasterizeGaussiansCUDA(
 		mode,
 		out_color.contiguous().data<float>(),
 		radii.contiguous().data<int>(),
-		debug);
+		debug,
+		variant);
   }
   return std::make_tuple(rendered, out_color, radii, geomBuffer, binningBuffer, imgBuffer);
 }
@@ -115,7 +117,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	const torch::Tensor& binningBuffer,
 	const torch::Tensor& imageBuffer,
 	const int mode,
-	const bool debug) 
+	const bool debug,
+	const CudaRasterizer::Rasterizer::Variant variant)
 {
   const int P = means3D.size(0);
   const int H = dL_dout_color.size(1);
@@ -158,7 +161,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	  dL_dscales.contiguous().data<float>(),
 	  dL_drotations.contiguous().data<float>(),
 	  mode,
-	  debug);
+	  debug,
+	  variant);
   }
   return std::make_tuple(dL_dmeans2D, dL_dopacity, dL_dmu, dL_dmeans3D, dL_dcov3D, dL_dscales, dL_drotations);
 }

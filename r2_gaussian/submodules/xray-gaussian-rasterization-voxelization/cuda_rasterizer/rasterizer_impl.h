@@ -12,6 +12,7 @@
 #pragma once
 
 #include <iostream>
+#include <type_traits>
 #include <vector>
 #include "rasterizer.h"
 #include <cuda_runtime_api.h>
@@ -39,6 +40,7 @@ namespace CudaRasterizer
 		uint32_t* point_offsets;
 		uint32_t* tiles_touched;
 
+		template<Rasterizer::Variant V>
 		static GeometryState fromChunk(char*& chunk, size_t P);
 	};
 
@@ -50,11 +52,12 @@ namespace CudaRasterizer
 		static ImageState fromChunk(char*& chunk, size_t N);
 	};
 
+	template<typename KeyT>
 	struct BinningState
 	{
 		size_t sorting_size;
-		uint64_t* point_list_keys_unsorted;
-		uint64_t* point_list_keys;
+		KeyT* point_list_keys_unsorted;
+		KeyT* point_list_keys;
 		uint32_t* point_list_unsorted;
 		uint32_t* point_list;
 		char* list_sorting_space;
@@ -62,7 +65,7 @@ namespace CudaRasterizer
 		static BinningState fromChunk(char*& chunk, size_t P);
 	};
 
-	template<typename T> 
+	template<typename T>
 	size_t required(size_t P)
 	{
 		char* size = nullptr;
