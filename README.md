@@ -1,8 +1,8 @@
 # GXSplat
 
-*High performance GPU accelerated 3DGS-based X-ray imaging*
+_High performance GPU accelerated 3DGS-based X-ray imaging_
 
-GXSplat (**G**aussian splatting for **X**-ray imaging, accelerated) is a set of optimisations that make Gaussian-splatting X-ray forward projection faster on GPUs. X-ray attenuation, unlike RGB alpha blending, doesn't depend on the order Gaussians are added in. GXSplat restructures the rasterisation pipeline around that fact without changing the Gaussian attenuation model or the trained scenes. The techniques aren't tied to a particular method: they apply to any Gaussian-based X-ray forward projector with the usual *preprocess → duplicate → sort → render* pipeline, such as X-Gaussian, R²-Gaussian, Vol3DGS or X-Field. The method, the motivation behind each optimisation, and all results are in our paper: [*GXSplat: High performance GPU accelerated 3DGS-based X-ray imaging*](https://arxiv.org/abs/XXXX.XXXXX) (arXiv link coming soon).
+GXSplat (**G**aussian splatting for **X**-ray imaging, accelerated) is a set of optimisations that make Gaussian-splatting X-ray forward projection faster on GPUs. X-ray attenuation, unlike RGB alpha blending, doesn't depend on the order Gaussians are added in. GXSplat restructures the rasterisation pipeline around that fact without changing the Gaussian attenuation model or the trained scenes. The techniques aren't tied to a particular method: they apply to any Gaussian-based X-ray forward projector with the usual _preprocess → duplicate → sort → render_ pipeline, such as X-Gaussian, R²-Gaussian, Vol3DGS or X-Field. The method, the motivation behind each optimisation, and all results are in our paper: [_GXSplat: High performance GPU accelerated 3DGS-based X-ray imaging_](https://arxiv.org/abs/2612.27041).
 
 As a reference implementation, this repository applies GXSplat to [R²-Gaussian](https://github.com/Ruyi-Zha/r2_gaussian), which was the baseline in the paper. Use it to reproduce our results, run GXSplat on your own machine and data, or as a guide for porting the optimisations to other X-ray Gaussian renderers.
 
@@ -33,12 +33,12 @@ Keep `UV_INDEX` exported; a `uv run` without it re-syncs to the CUDA 13.0 wheels
 
 The R²-Gaussian reference implementation keeps R²-Gaussian's training, evaluation and data pipeline. The only addition is `--raster_variant`, which chooses the rasteriser:
 
-| `--raster_variant` | Rasteriser |
-| --- | --- |
-| `0` (default) | Baseline R²-Gaussian |
-| `1` | Depth-sort removal |
-| `2` | Depth-sort removal + coalesced `duplicateWithKeys` |
-| `3` | Depth-sort removal + AccuTile Gaussian–tile culling |
+| `--raster_variant` | Rasteriser                                          |
+| ------------------ | --------------------------------------------------- |
+| `0` (default)      | Baseline R²-Gaussian                                |
+| `1`                | Depth-sort removal                                  |
+| `2`                | Depth-sort removal + coalesced `duplicateWithKeys`  |
+| `3`                | Depth-sort removal + AccuTile Gaussian–tile culling |
 
 Variants `1` and `2` are lossless: they render the same images as the baseline. Variant `3` gives up a little accuracy for more speed. All variants use the same Gaussian representation, so a model trained with one variant can be rendered with any other.
 
@@ -58,12 +58,12 @@ For data formats, generating your own projections, point-cloud initialisation (`
 
 The scripts in [`scripts/benchmark`](scripts/benchmark) compare the rasteriser variants on any trained model. Pass models as `NAME=PATH`, where `PATH` is a model folder written by `train.py`. Each script takes `--variants`, writes to `results/`, and lists its options with `--help`.
 
-| Script | Measures |
-| --- | --- |
+| Script                 | Measures                                                                                                                                                                             |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `forward_benchmark.py` | Per-kernel time and FPS of each variant over a set of cone-beam views, timed with [Nsight Compute](https://developer.nvidia.com/nsight-compute) (`ncu`). Also saves the projections. |
-| `image_metrics.py` | PSNR, SSIM and LPIPS of each variant against the baseline, on the projections saved by `forward_benchmark.py`. |
-| `profile_kernel.py` | `ncu` memory and warp metrics of one kernel (`--kernel`) across variants. |
-| `training_time.py` | Wall-clock training time with each variant. Arguments after `--` go to `train.py`. |
+| `image_metrics.py`     | PSNR, SSIM and LPIPS of each variant against the baseline, on the projections saved by `forward_benchmark.py`.                                                                       |
+| `profile_kernel.py`    | `ncu` memory and warp metrics of one kernel (`--kernel`) across variants.                                                                                                            |
+| `training_time.py`     | Wall-clock training time with each variant. Arguments after `--` go to `train.py`.                                                                                                   |
 
 For example, to compare all variants on your own model at a lower resolution:
 
@@ -131,8 +131,8 @@ If you use GXSplat, please cite our paper:
 @misc{verma_gxsplat,
   title  = {GXSplat: High performance GPU accelerated 3DGS-based X-ray imaging},
   author = {Utkarsh Verma and Klaus J. Engel and H. Peter Hofstee and Zaid Al-Ars},
-  eprint = {XXXX.XXXXX},
+  eprint = {2612.27041},
   archivePrefix = {arXiv},
-  year   = {XXXX},
+  year   = {2026},
 }
 ```
